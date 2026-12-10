@@ -298,6 +298,15 @@ public class DatasetHelper(ILogger logger, IStorageProviderReader storageProvide
     public static uint ComputeCrc32(ReadOnlySpan<byte> inputData) =>
         inputData.Length == 0 ? 0 : System.IO.Hashing.Crc32.HashToUInt32(inputData);
 
+    /// <summary>
+    /// The etag of an entity, for <see cref="WriteCondition.IfMatch"/>: a hash of its stored bytes, opaque to clients.
+    /// </summary>
+    // ponytail: length + CRC32, the same identity the writer's no-op check already trusts. A stronger hash would
+    // disagree with that check; switch both together if CRC collisions ever matter.
+    public static string ETag(ReadOnlySpan<byte> entityBytes) => ETag(entityBytes.Length, ComputeCrc32(entityBytes));
+
+    internal static string ETag(int length, uint crc32) => $"{length:x}-{crc32:x8}";
+
     public static string GetTempFilePath()
     {
         return Path.Combine(GetTempFileDirectory(), Path.GetRandomFileName());
