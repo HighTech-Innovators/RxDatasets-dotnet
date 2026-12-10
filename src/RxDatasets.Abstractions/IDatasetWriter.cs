@@ -18,6 +18,21 @@ public interface IDatasetWriter<T>
     /// </summary>
     Task<WriteResponse> PutOrDeleteMany(IAsyncEnumerable<(string name, byte[]? entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> changes, CancellationToken ct = default);
 
+    /// <summary>
+    /// <see cref="PutOrDeleteMany(IAsyncEnumerable{ValueTuple{string, byte[], string, DateTimeOffset?}}, CancellationToken)"/>
+    /// where each change may carry a <see cref="WriteCondition"/>, checked atomically with the write (optimistic concurrency).
+    /// A change that is a no-op (a put of the stored bytes, a delete of an absent entity) passes whatever its condition,
+    /// so a retried write succeeds. Otherwise <c>IfMatch</c> needs a stored entity with that etag and <c>IfNotExists</c>
+    /// needs no stored entity. Any failed condition throws <see cref="WriteConditionFailedException"/> and nothing is written.
+    /// </summary>
+    /// <exception cref="ArgumentException">A change sets both conditions, a delete sets <c>IfNotExists</c>, or a name with a
+    /// condition appears more than once.</exception>
+    /// <exception cref="NotSupportedException">This writer has no conditional writes and a change sets a condition.</exception>
+    Task<WriteResponse> PutOrDeleteMany(IAsyncEnumerable<(string name, byte[]? entityBytes, string? trackingId, DateTimeOffset? slaTimestamp, WriteCondition condition)> changes, CancellationToken ct = default)
+        => PutOrDeleteMany(changes.Select(c => c.condition.IsSet
+            ? throw new NotSupportedException($"{GetType().Name} does not support conditional writes")
+            : (c.name, c.entityBytes, c.trackingId, c.slaTimestamp)), ct);
+
     [Obsolete("Use Delete(name, trackingId, slaTimestamp, ct) instead.")]
     Task<WriteResponse> Delete(string name, CancellationToken ct = default)
         => Delete(name, null, null, ct);
