@@ -483,6 +483,41 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
         return await PutEntitiesAsync(changes, includeParents: false, performImplicitDeletes: false, ct);
     }
 
+    public async Task<IDatasetWriter<T>.WriteResponse> PutOrDeleteMany(IAsyncEnumerable<(string name, byte[]? entityBytes, string? trackingId, DateTimeOffset? slaTimestamp, WriteCondition condition)> changes, CancellationToken ct = default)
+    {
+        ThrowIfNotInitialized();
+        var operations = new List<(string Name, byte[]? EntityBytes, string? TrackingId, DateTimeOffset? SlaTimestamp)>();
+        var conditions = new List<WriteCondition>();
+        await foreach (var (name, entityBytes, trackingId, slaTimestamp, condition) in changes.WithCancellation(ct))
+        {
+            if (entityBytes != null)
+                EnsureNameIsValid(name);
+            if (!string.IsNullOrEmpty(condition.IfMatch) && condition.IfNotExists)
+                throw new ArgumentException($"'{name}' sets both IfMatch and IfNotExists");
+            if (entityBytes == null && condition.IfNotExists)
+                throw new ArgumentException($"The delete of '{name}' sets IfNotExists");
+            operations.Add((name, entityBytes, trackingId, slaTimestamp));
+            conditions.Add(condition);
+        }
+
+        // Last change wins would leave unclear which condition applies
+        var counts = operations.CountBy(op => op.Name).ToDictionary();
+        var repeated = operations.Where((op, i) => conditions[i].IsSet && counts[op.Name] > 1)
+            .Select(op => op.Name).Distinct().ToList();
+        if (repeated.Count > 0)
+            throw new ArgumentException($"A name with a condition appears more than once: {string.Join(", ", repeated)}");
+
+        // ponytail: always through the coalescing queue, which checks the conditions under the write lock; it is also
+        // safe with EnableWriteCoalescing off, since it takes the same semaphore as the direct writes.
+        return await EnqueueAndAwait(new WriteIntent
+        {
+            Operations = operations.ToArray(),
+            Conditions = conditions.Any(c => c.IsSet) ? conditions.ToArray() : null,
+            Completion = new(),
+            CancellationToken = ct
+        });
+    }
+
     private async Task<IDatasetWriter<T>.WriteResponse> PutEntitiesAsync(
         IAsyncEnumerable<(string name, byte[]? entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> entities,
         bool includeParents,
@@ -1080,6 +1115,18 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
                     }
                 }
 
+                if (intent.Conditions != null)
+                {
+                    var failed = FailedConditions(intent, intentFinalStates, index, virtualState);
+                    if (failed.Count > 0)
+                    {
+                        staging.Rollback(mark);
+                        errors[i] = new WriteConditionFailedException(failed);
+                        responses[i] = new IDatasetWriter<T>.WriteResponse();
+                        continue;
+                    }
+                }
+
                 // Now compare each entity's final state against the virtual index
                 foreach (var (name, (finalBytes, finalCrc, finalTrackingId, finalSlaTimestamp)) in intentFinalStates)
                 {
@@ -1173,6 +1220,38 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
         return (mergedChanges.ToArray(), responses, errors);
     }
 
+    /// <summary>
+    /// The names whose condition fails against the state after the earlier intents of the batch. A change that is a
+    /// no-op by the same rule as the merge passes whatever its condition, so a retried write succeeds.
+    /// </summary>
+    private static List<string> FailedConditions(WriteIntent intent,
+        Dictionary<string, (byte[]? Bytes, uint Crc32, string? TrackingId, DateTimeOffset? SlaTimestamp)> finalStates,
+        ImmutableDatasetState index,
+        Dictionary<string, (byte[]? Bytes, uint Crc32, bool Exists, string? TrackingId, DateTimeOffset? SlaTimestamp)> virtualState)
+    {
+        var failed = new List<string>();
+        for (int op = 0; op < intent.Operations!.Length; op++)
+        {
+            var condition = intent.Conditions![op];
+            if (!condition.IsSet)
+                continue;
+
+            var name = intent.Operations[op].Name;
+            var (finalBytes, finalCrc, _, _) = finalStates[name];
+            var (exists, crc, length) = virtualState.TryGetValue(name, out var vs) ? (vs.Exists, vs.Crc32, vs.Bytes?.Length ?? 0)
+                : index.TryGetEntity(name, out var entity) ? (true, entity.Crc32, entity.Length)
+                : (false, 0u, 0);
+
+            var noOp = finalBytes == null ? !exists : exists && crc != 0 && crc == finalCrc;
+            // ponytail: a legacy entity without a stored CRC has an etag no client can match; rewrite it to fix that
+            var holds = condition.IfNotExists ? !exists : exists && DatasetHelper.ETag(length, crc) == condition.IfMatch;
+            if (!noOp && !holds)
+                failed.Add(name);
+        }
+
+        return failed;
+    }
+
     private static void StageAliases(WriteIntent intent, uint[]? crcs, ImmutableDatasetState index,
         IEnumerable<string> namesInBatch, AliasStaging staging)
     {
@@ -1215,6 +1294,8 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
     internal sealed class WriteIntent
     {
         public (string Name, byte[]? EntityBytes, string? TrackingId, DateTimeOffset? SlaTimestamp)[]? Operations { get; init; }
+        /// <summary>One per operation, or null when none has a condition. A conditional name appears once.</summary>
+        public WriteCondition[]? Conditions { get; init; }
         public string? DeleteChildrenAncestor { get; init; }
         public string? TrackingId { get; init; }
         public DateTimeOffset? SlaTimestamp { get; init; }
