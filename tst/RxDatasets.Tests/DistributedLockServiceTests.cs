@@ -369,8 +369,12 @@ public class DistributedLockServiceTests : IDisposable
         // Simulate persistent IO errors - service can't write the lock file
         SetupWriteFailures(_ => true, "Persistent IO error");
 
-        // Act - wait for multiple renewal attempts and lock expiration
-        Advance(TimeSpan.FromMinutes(6)); // beyond renewal window
+        // Act - step through renewal attempts and lock expiration; stepping (not one big advance) lets a renewal pass
+        // that is still on the thread pool park on the virtual clock before the time it waits for has gone by
+        await WaitUntilAdvancingAsync(
+            () => _notifications.Any(n => n.LockStatus == DistirbutedLockStatus.Lost),
+            TimeSpan.FromSeconds(5),
+            maxSteps: 240);
 
         // Assert
         _notifications.Should().Contain(n => n.LockStatus == DistirbutedLockStatus.Acquried);
