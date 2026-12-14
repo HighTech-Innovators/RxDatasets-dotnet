@@ -128,4 +128,74 @@ public class HistoryTrackingTests : IDisposable
         entry.TrackingId.Should().BeEmpty();
         entry.SlaTimestamp.Should().BeNull();
     }
+
+    private static DateTimeOffset At(int hour, int minute) => new(2026, 10, 27, hour, minute, 0, TimeSpan.Zero);
+
+    private async Task<DatasetReaderWriter<object>> ReaderWriterWith(params string[] names)
+    {
+        var readerWriter = new DatasetReaderWriter<object>(
+            _hub, NullLogger<DatasetWriter<object>>.Instance, _storage, Options.Create(new WriterConfig()));
+        await _hub.Notify(new Notifications.StorageProviderReadinessNotifcation(ServiceStatus.Ready));
+        await readerWriter.PutMany(names.Select(n => (n, Encoding.UTF8.GetBytes("old"), (string?)null, (DateTimeOffset?)null)).ToAsyncEnumerable());
+        return readerWriter;
+    }
+
+    private static async Task<List<(string, string, DateTimeOffset?)>> Deletes(DatasetReaderWriter<object> readerWriter, string parent)
+    {
+        var deletes = new List<(string, string, DateTimeOffset?)>();
+        await foreach (var entry in readerWriter.StreamHistory(parent))
+            if (entry.ChangeType == ChangeType.Deleted)
+                deletes.Add((entry.Id, entry.TrackingId, entry.SlaTimestamp));
+        return deletes;
+    }
+
+    [Fact]
+    public async Task PutAllChildren_ImplicitDeletes_TakeTheEarliestSlaUnderTheirParent_AndItsTrackingId()
+    {
+        var readerWriter = await ReaderWriterWith("a/1/p/1", "a/1/p/9", "b/2/p/9", "c/3/p/9");
+
+        await readerWriter.PutAllChildren(new (string, byte[], string?, DateTimeOffset?)[]
+        {
+            ("a/1/p/1", Encoding.UTF8.GetBytes("new"), "A1", At(10, 0)),
+            ("a/1/p/2", Encoding.UTF8.GetBytes("new"), "A2", At(9, 30)),
+            ("b/2/p/1", Encoding.UTF8.GetBytes("new"), "B", At(9, 0)),
+            ("c/3/p/1", Encoding.UTF8.GetBytes("new"), "C1", null),
+            ("c/3/p/2", Encoding.UTF8.GetBytes("new"), "C2", null),
+        }.ToAsyncEnumerable());
+
+        (await Deletes(readerWriter, "a/1")).Should().Equal(("a/1/p/9", "A2", (DateTimeOffset?)At(9, 30)));
+        (await Deletes(readerWriter, "b/2")).Should().Equal(("b/2/p/9", "B", (DateTimeOffset?)At(9, 0)));
+        // No write under c/3 has an SLA: the first tracking id, and no SLA
+        (await Deletes(readerWriter, "c/3")).Should().Equal(("c/3/p/9", "C1", (DateTimeOffset?)null));
+    }
+
+    [Fact]
+    public async Task PutAll_ImplicitDeletes_TakeTheEarliestSlaOfTheStream_AndItsTrackingId()
+    {
+        var readerWriter = await ReaderWriterWith("t/T/items/1", "t/T/items/2");
+
+        await readerWriter.PutAll(new (string, byte[], string?, DateTimeOffset?)[]
+        {
+            ("t/T/items/1", Encoding.UTF8.GetBytes("new"), "X", null),
+            ("t/T/items/3", Encoding.UTF8.GetBytes("new"), "Y", At(10, 0)),
+            ("t/T/items/4", Encoding.UTF8.GetBytes("new"), "Z", At(9, 0)),
+        }.ToAsyncEnumerable());
+
+        (await Deletes(readerWriter, "t/T")).Should().Equal(("t/T/items/2", "Z", (DateTimeOffset?)At(9, 0)));
+    }
+
+    [Fact]
+    public async Task PutAll_ImplicitDeletes_WithoutAnySla_TakeTheFirstTrackingId()
+    {
+        var readerWriter = await ReaderWriterWith("t/T/items/1", "t/T/items/2");
+
+        await readerWriter.PutAll(new (string, byte[], string?, DateTimeOffset?)[]
+        {
+            ("t/T/items/1", Encoding.UTF8.GetBytes("new"), null, null),
+            ("t/T/items/3", Encoding.UTF8.GetBytes("new"), "Y", null),
+            ("t/T/items/4", Encoding.UTF8.GetBytes("new"), "Z", null),
+        }.ToAsyncEnumerable());
+
+        (await Deletes(readerWriter, "t/T")).Should().Equal(("t/T/items/2", "Y", (DateTimeOffset?)null));
+    }
 }
