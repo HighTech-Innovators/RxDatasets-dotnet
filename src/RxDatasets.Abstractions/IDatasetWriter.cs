@@ -7,8 +7,19 @@ public interface IDatasetWriter<T>
     Task<WriteResponse> DeleteMany(IAsyncEnumerable<(string name, string? trackingId, DateTimeOffset? slaTimestamp)> names, CancellationToken ct = default);
     Task<WriteResponse> DeleteChildren(string ancestor, string? trackingId, DateTimeOffset? slaTimestamp, CancellationToken ct = default);
     Task<WriteResponse> Put(string name, byte[] entityBytes, string? trackingId, DateTimeOffset? slaTimestamp, CancellationToken ct = default);
+    /// <summary>
+    /// Puts the entities and deletes every entity of the dataset that is not in the stream. These implicit deletes
+    /// carry the earliest <c>slaTimestamp</c> of the stream and the tracking id of that same write. Writes without an
+    /// SLA count as least urgent; if none has one, the deletes have no SLA and the first tracking id that is set.
+    /// </summary>
     Task<WriteResponse> PutAll(IAsyncEnumerable<(string name, byte[] entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> entities, CancellationToken ct = default);
     Task<WriteResponse> PutMany(IAsyncEnumerable<(string name, byte[] entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> entities, CancellationToken ct = default);
+    /// <summary>
+    /// Puts the entities and, for each parent in the stream, deletes its children that are not in the stream. A
+    /// parent's implicit deletes carry the earliest <c>slaTimestamp</c> of the stream's writes under that parent and
+    /// the tracking id of that same write. Writes without an SLA count as least urgent; if none under the parent has
+    /// one, the deletes have no SLA and the first tracking id under that parent that is set.
+    /// </summary>
     Task<WriteResponse> PutAllChildren(IAsyncEnumerable<(string name, byte[] entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> entities, CancellationToken ct = default);
     /// <summary>
     /// Performs a mix of put and delete operations in a single transactional delta. If <c>entityBytes</c> is null the item is treated as a delete.

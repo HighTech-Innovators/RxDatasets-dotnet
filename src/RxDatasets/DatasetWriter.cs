@@ -558,7 +558,7 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
             IEnumerable<string> implicitDeletes;
             if (includeParents)
             {
-                implicitDeletes = DatasetHelper.GetImplicitDeletesForParentNames(_index!, receivedNames, allParents);
+                implicitDeletes = DatasetHelper.GetImplicitDeletesForParentNames(_index!, receivedNames, allParents.Keys.ToHashSet());
             }
             else
             {
@@ -569,7 +569,15 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
             {
                 if (_index!.TryGetEntity(name, out var existingEntity))
                 {
-                    deltaIndex.DeletedEntities.Add(new DeletedEntity { Name = name, PreviousVersion = existingEntity.Version });
+                    // An empty PutAll has no entry: its deletes get no metadata
+                    allParents.TryGetValue(includeParents ? DatasetHelper.FindParentOfEntity(name)! : "", out var meta);
+                    deltaIndex.DeletedEntities.Add(new DeletedEntity
+                    {
+                        Name = name,
+                        PreviousVersion = existingEntity.Version,
+                        TrackingId = meta.trackingId ?? "",
+                        SlaTimestamp = meta.slaTimestamp.HasValue ? Timestamp.FromDateTimeOffset(meta.slaTimestamp.Value) : null
+                    });
                 }
             }
         }
@@ -616,7 +624,7 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
         };
     }
 
-    private async Task<(DeltaIndex deltaIndex, HashSet<string> receivedNames, HashSet<string> allParents)> CreateDeltaIndexFromAsyncEnumerable(
+    private async Task<(DeltaIndex deltaIndex, HashSet<string> receivedNames, Dictionary<string, (string? trackingId, DateTimeOffset? slaTimestamp)> allParents)> CreateDeltaIndexFromAsyncEnumerable(
         ImmutableDatasetState index,
         IAsyncEnumerable<(string name, byte[]? entityBytes, string? trackingId, DateTimeOffset? slaTimestamp)> entities,
         bool includeParents,
@@ -626,7 +634,7 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
     {
         var deltaIndex = new DeltaIndex { DeltaVersion = index.LatestVersion + 1, DeltaVersionLegacy = 0 };
         var receivedNames = new HashSet<string>();
-        var allParents = new HashSet<string>();
+        var allParents = new Dictionary<string, (string? trackingId, DateTimeOffset? slaTimestamp)>();
 
         // Track final state per entity - last operation wins
         var entityFinalStates = new Dictionary<string, (uint crc32, long position, int length)?>();
@@ -658,14 +666,15 @@ public class DatasetWriter<T> : IDatasetWriter<T>, IDisposable
                 }
             }
 
-            if (includeParents)
-            {
-                var parent = DatasetHelper.ParentForPutAllChildren(name);
-                // The first time a parent appears, its existing children free their aliases: each is either sent
-                // again or implicitly deleted
-                if (allParents.Add(parent))
-                    staging.ReleaseChildren(parent);
-            }
+            // Per parent, the metadata its implicit deletes take: earliest SLA and its tracking id. PutAll has the
+            // whole dataset as its one parent, under ""
+            var parent = includeParents ? DatasetHelper.ParentForPutAllChildren(name) : "";
+            // The first time a parent appears, its existing children free their aliases: each is either sent
+            // again or implicitly deleted
+            if (!allParents.TryGetValue(parent, out var parentMeta) && includeParents)
+                staging.ReleaseChildren(parent);
+            allParents[parent] = (UpdateTrackingId(parentMeta.trackingId, parentMeta.slaTimestamp, trackingId, slaTimestamp),
+                UpdateSlaTimestamp(parentMeta.slaTimestamp, slaTimestamp));
 
             uint crc32 = entityBytes == null ? 0 : DatasetHelper.ComputeCrc32(entityBytes);
 
